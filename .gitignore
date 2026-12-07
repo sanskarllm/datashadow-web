@@ -1,0 +1,17 @@
+# private data: never upload
+cloud-data/
+*.dshr
+*UNENCRYPTED.csv
+.env
+.env.*
+
+# slides and exports
+*.ppt
+*.pptx
+*.pdf
+~$*
+
+# tools
+node_modules/
+.netlify/
+.claude/

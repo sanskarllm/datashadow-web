@@ -1,0 +1,15 @@
+{
+  "name": "datashadow-hr",
+  "version": "2.0.0",
+  "description": "Zero-trust HR workspace: employee data stays in the browser and in encrypted files; Netlify holds only accounts, password verifiers and encrypted keys.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "@netlify/database": "^2.0.4"
+  }
+}
