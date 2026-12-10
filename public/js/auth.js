@@ -1,13 +1,10 @@
-// Account sign-in, zero-knowledge style.
-//   password --PBKDF2 (600k)--> 64 bytes = authKey (sent, proves you know the password)
-//                                        + KEK     (stays here, decrypts your vault key)
-// The server stores scrypt(authKey) and the vault key encrypted with the KEK, so it can
-// check a login and hand back your key, but can't read the password, the key or a vault.
+// Enhanced account sign-in with 2FA, sessions, more features.
+// Original zero-knowledge design preserved.
 import { toB64, fromB64 } from './crypto.js';
 
 const enc = new TextEncoder();
 const ITERATIONS = 600000;
-const SECRET_FIELDS = { authKey: '‹derived proof, not the password›', currentAuthKey: '‹derived proof›', recoveryAuthKey: '‹derived proof›', token: '‹session token›', wrappedKey: '‹encrypted vault key›' };
+const SECRET_FIELDS = { authKey: '‹derived proof, not the password›', currentAuthKey: '‹derived proof›', recoveryAuthKey: '‹derived proof›', token: '‹session token›', wrappedKey: '‹encrypted vault key›', totp: '‹TOTP secret›' };
 const redact = (o) => (o && typeof o === 'object' ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, SECRET_FIELDS[k] || redact(v)])) : o);
 
 export async function derive(password, kdf) {
@@ -34,7 +31,6 @@ async function keyIdOf(raw) {
   return [...h.slice(0, 8)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-// 32-symbol alphabet without look-alikes: 5 bits per character, no modulo bias.
 const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const randomCode = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => ALPHA[b % 32]).join('').match(/.{1,4}/g).join('-');
 const normCode = (c) => String(c).toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -52,11 +48,20 @@ export function passwordScore(pw) {
   return Math.min(4, (pw.length >= 12) + (pw.length >= 16) + (classes >= 3) + (pw.length >= 20 || classes === 4));
 }
 
+// Simple TOTP helpers (client-side generation for setup)
+export async function generateTotpSecret() {
+  const bytes = crypto.getRandomValues(new Uint8Array(20));
+  return toB64(bytes).replace(/=/g, '');
+}
+export function totpUri(secret, account, username) {
+  return `otpauth://totp/DataShadow:${encodeURIComponent(account)}:${encodeURIComponent(username)}?secret=${secret}&issuer=DataShadow`;
+}
+
 export class Session {
   constructor() { this.egress = []; this.onEgress = null; this.clear(); }
   clear() {
     this.vaultKey?.fill(0);
-    this.token = null; this.user = null; this.account = null; this.kdf = null; this.vaultKey = null; this.keyId = null; this.expiresAt = 0;
+    this.token = null; this.user = null; this.account = null; this.kdf = null; this.vaultKey = null; this.keyId = null; this.expiresAt = 0; this.totpEnabled = false;
   }
   get active() { return !!this.token; }
   get isAdmin() { return this.user?.role === 'admin'; }
@@ -80,7 +85,7 @@ export class Session {
   log(entry) { this.egress.unshift(entry); this.egress = this.egress.slice(0, 200); this.onEgress?.(entry); }
 
   accept(res, vaultKey) {
-    Object.assign(this, { token: res.token, expiresAt: res.expiresAt, user: res.user, account: res.account, kdf: res.kdf, keyId: res.keyId, vaultKey });
+    Object.assign(this, { token: res.token, expiresAt: res.expiresAt, user: res.user, account: res.account, kdf: res.kdf, keyId: res.keyId, vaultKey, totpEnabled: !!res.user?.totpEnabled });
   }
 
   async register({ account, holderName, username, password }) {
@@ -91,10 +96,10 @@ export class Session {
     return code;
   }
 
-  async login({ account, username, password }) {
+  async login({ account, username, password, totp }) {
     const { kdf } = await this.call('POST', '/prelogin', { account, username });
     const { authKey, kek } = await derive(password, kdf);
-    const res = await this.call('POST', '/login', { account, username, authKey });
+    const res = await this.call('POST', '/login', { account, username, authKey, totp });
     const vaultKey = await unwrap(kek, res.wrappedKey);
     if ((await keyIdOf(vaultKey)) !== res.keyId) throw new Error('The stored key does not match this account. Contact your admin.');
     this.accept(res, vaultKey);
@@ -117,7 +122,7 @@ export class Session {
     await this.call('POST', '/recover/reset', { token: r.token, username, ...cred });
   }
 
-  // ---- admin
+  // ---- admin & new features
   async addUser({ username, holderName, role }) {
     const temp = randomCode(16);
     await this.call('POST', '/users', { username, holderName, role, ...(await credential(temp, this.vaultKey)) });
@@ -135,5 +140,11 @@ export class Session {
     await this.call('POST', '/recovery', { recovery: await credential(normCode(code), this.vaultKey) });
     return code;
   }
+  async renameAccount(name) { return this.call('POST', '/account/rename', { name }); }
+  async deleteAccount() { return this.call('POST', '/account/delete', {}); }
+  async listSessions() { return this.call('GET', '/sessions'); }
+  async revokeSession(id) { return this.call('DELETE', `/sessions/${id}`); }
+  async enableTotp(secret, code) { return this.call('POST', '/totp/enable', { secret, code }); }
+  async disableTotp(code) { return this.call('POST', '/totp/disable', { code }); }
   signOut() { if (this.token) this.call('POST', '/logout', {}).catch(() => {}); this.clear(); }
 }
